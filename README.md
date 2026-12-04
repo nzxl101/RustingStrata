@@ -44,6 +44,60 @@ column moves by about 30% between runs on this machine (the 27 GB file is read t
 The method, the ranges, Vulkan, the other models and the quality checks are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
+## Qwen4-35B-A3B on a 12 GB RTX 3060 (this branch)
+
+This branch (`rtx3060-12gb-qwen4-35b`) is upstream `main` plus the patches needed to run
+[`unsloth/Qwen4-35B-A3B-GGUF`](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) `UD-Q4_K_XL` as a persistent,
+long-context agent on one 12 GB card. The model is 24.7 GB of weights plus an 11.5 GB per-layer embedding (PLE) table,
+so neither the experts nor the PLE table fit in VRAM, and the whole thing does not fit in the page cache either.
+
+Measured on:
+
+- RTX 3060 12 GB (360 GB/s), CUDA, 60-65 °C, 124-149 W while decoding
+- Ryzen 5 5600 (6C/12T), 32 GB RAM, SATA SSD (`~11k` 4 KiB random IOPS)
+- `serve --gpu --ctx 262144 --kv q8 --vram-margin 128 --chunk 1024 --mtp 1`, greedy
+
+| | Result |
+|---|---|
+| Decode, warm, 4K context, f16 KV | **77-83 tok/s** (92-93% expert hit rate) |
+| Decode, warm, 256K context, q8 KV | **72-73 tok/s** (82-83% expert hit rate) |
+| Prefill, 4K prompt | **390-440 tok/s** |
+| Prefill, 132K-token prompt | 374 tok/s (about 6 minutes cold; prefix caching makes later turns cheap) |
+| Long-context retrieval | passed: correct code recovered from a 132,782-token prompt |
+| Resident experts, 256K/q8 | 2693 of 10496, 5369 MB of expert slots |
+
+Context is paid for in expert slots (the KV cache is 20 MB per 1024 tokens at f16 and 10.6 MB at q8, the sparse
+indexer pool is 1.4 MB per 1024, and each resident expert is about 2 MB):
+
+| Context | KV | Resident experts | Hit rate | Decode |
+|---:|---|---:|---:|---:|
+| 4K | f16 | 4333 | 93.7% | 67-70 |
+| 64K | f16 | 3625 | 89.2% | 71 |
+| 128K | f16 | 2870 | 85.4% | 72 |
+| 256K | f16 | 1381 | 59-61% | 52 |
+| 256K | q8 | 2693 | 82-83% | 72-73 |
+| 512K | q8 | 1025 | ~50% | 48-51 |
+| 1M | q4 | 514 | ~35% | 42 |
+
+f16 runs out of VRAM at 512K and q8 at 1M; the model itself is trained to 1,048,576 tokens. 256K with q8 KV is the
+practical ceiling on this card: it keeps decode near the 4K number, while 512K and 1M lose so many expert slots that
+every token starts paying for PCIe transfers. Background RAM users (a torrent client, a media server, Docker) reduce
+the hit rate, because the experts live in the page cache.
+
+What the branch changes:
+
+- **`qwen4` pre-tokenizer** (`tokenizer.rs`): map it to the Qwen3.5 regexes, as llama.cpp does.
+- **MTP on Qwen4** (`weights.rs`): the fused `hc_attn_down_inject` / `hc_ffn_down_inject` tensors are split into their
+  low-rank and inject halves for the MTP block too (`0..n_layer + n_nextn`). Without this the draft head does not load.
+- **PLE table off the page cache** (`weights.rs`, `model.rs`, `gpu_model.rs`): rows are read with `O_DIRECT` on any
+  file system when the model does not fit in RAM (previously ZFS only), 16 scattered rows per token are issued in
+  parallel, a small in-process row cache skips repeats, and a prefetch thread warms the rows the MTP drafter will
+  verify while the GPU runs the draft head. This is worth about 20% decode on a SATA drive, and it keeps the 11.5 GB
+  table from evicting the experts.
+- **Page-cache trim at load** (`gguf.rs`, `gpu_model.rs`): `posix_fadvise(DONTNEED)` on every tensor that is not a
+  routed expert, freeing ~13.6 GB (dense weights, PLE, output heads) so the ~21 GB of experts own the cache. Warm
+  decode reads about 0.4 MB per token from the drive at a ~92% hit rate.
+
 ## Install
 
 Windows (PowerShell; installs to `%LOCALAPPDATA%\Programs\RustingStrata`, adds it to PATH and makes a Start menu

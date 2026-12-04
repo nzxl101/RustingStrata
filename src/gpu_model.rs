@@ -1211,6 +1211,13 @@ impl<'a> GpuModel<'a> {
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let _ = &mut ext_draft;
+        // A model that does not fit in RAM shares the page cache with everything else: let go of every tensor the
+        // session does not read every token, so the routed experts keep the room. On this 35B that is ~4 GB of dense
+        // weights and the 11.5 GB n-gram table, against 21 GB of experts in a 22 GB cache.
+        if !crate::weights::fits_ram() {
+            let freed = m.w.g.drop_pages_except(|n| n.ends_with("_exps.weight"));
+            if freed > 0 { crate::say!("page cache: let go of {} MB the session does not read every token, for the experts", freed >> 20); }
+        }
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, kv_stage })
@@ -2068,7 +2075,9 @@ impl<'a> GpuModel<'a> {
         if self.ple_ring.is_some() {
             self.ple_prev = self.ple_undo.0;
             let kept: Vec<u32> = self.ple_undo.1.iter().take(keep).copied().collect();
-            for t in kept { self.m.ple_embed(&mut self.ple_prev, t); }
+            // Only the n-gram context (`ple_prev`) has to move forward; the rows themselves were read before the
+            // verify and their GPU ring rows are still there, so do not fault the table back in for them.
+            for t in kept { self.m.ple_rows(&mut self.ple_prev, t); }
         }
         if let Some(df) = self.dflash.as_mut() {
             df.pend_ctx = keep;
@@ -2937,11 +2946,16 @@ impl<'a> GpuModel<'a> {
         let is_eagle = h.eagle.is_some();
         let k_eff = if partial_moe && k > 1 && hits12 < if is_eagle { 7 } else { 11 } { 1 } else { k };
         let mut toks = vec![t];
+        // Warm the PLE row cache for the tokens this step will verify while the draft head (GPU) runs: `t` now, each
+        // draft as it comes back. Rows are a few hundred bytes but each costs a random 4 KiB drive read.
+        let mut pv = self.ple_prev;
+        if self.ple_ring.is_some() { self.m.ple_prefetch(&mut pv, t); }
         let mut hid = self.row_ptr(row + 1 - nf);
         for i in 0..k_eff {
             let d = if i == 0 { self.mtp_run(&first, hid, true)? } else { self.mtp_run(&toks[i..=i], hid, true)? };
             hid = self.tail().mtp.as_ref().unwrap().x.addr() + 4 * ((if i == 0 { nf } else { 1 } - 1) * self.row_width()) as u64;
             toks.push(d);
+            if self.ple_ring.is_some() { self.m.ple_prefetch(&mut pv, d); }
         }
         let start = self.pos;
         let (n, next) = if smp.temp <= 0.0 {

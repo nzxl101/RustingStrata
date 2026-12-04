@@ -226,6 +226,39 @@ impl Gguf {
         let o = data_offset + t.offset as usize;
         mmap.0.get(o..o + byte_len).context("GGUF tensor bytes out of range")
     }
+
+    /// Let the page cache go of every tensor whose name `keep` rejects, so a model that does not fit in RAM leaves the
+    /// room to the tables a session reads on every token (the routed experts) instead of to the rest. The dropped
+    /// pages of a tensor that is read again are faulted back in from the map. Linux only; returns the bytes dropped.
+    pub fn drop_pages_except(&self, keep: impl Fn(&str) -> bool) -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            const POSIX_FADV_DONTNEED: i32 = 4;
+            unsafe extern "C" {
+                fn posix_fadvise(fd: i32, offset: i64, len: i64, advice: i32) -> i32;
+            }
+            use std::os::fd::AsRawFd;
+            let mut total = 0;
+            for (i, (m, data_offset)) in self.files.iter().enumerate() {
+                let ranges: Vec<(u64, u64)> = self.tensors.values().filter(|t| t.file == i && !keep(&t.name))
+                    .filter_map(|t| {
+                        let ty = GgmlType::from_u32(t.ty).ok()?;
+                        let len = ty.row_bytes(*t.dims.first()?) as u64 * t.dims[1..].iter().product::<u64>();
+                        Some((*data_offset as u64 + t.offset, len))
+                    }).collect();
+                if ranges.is_empty() { continue; }
+                let Ok(f) = std::fs::File::open(&m.1) else { continue };
+                let fd = f.as_raw_fd();
+                for (o, n) in ranges {
+                    // A failed advice only means the pages stay: they are evicted later like any other.
+                    if unsafe { posix_fadvise(fd, o as i64, n as i64, POSIX_FADV_DONTNEED) } == 0 { total += n as usize; }
+                }
+            }
+            total
+        }
+        #[cfg(not(target_os = "linux"))]
+        { let _ = keep; 0 }
+    }
 }
 
 const GGUF_ALIGNMENT: usize = 32;

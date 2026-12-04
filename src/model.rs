@@ -36,6 +36,10 @@ pub struct Model<'a> {
     pub draft_model: Option<Box<Model<'a>>>,
     ple: Option<Ple>,
     fast_matvec: bool,
+    /// Raw PLE rows read so far, keyed by table row (`ple_embed` reads in, the prefetch thread fills ahead).
+    ple_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, Vec<u8>>>>,
+    /// Queue of rows for the prefetch thread (None without `direct`).
+    ple_tx: Option<std::sync::mpsc::Sender<Vec<u64>>>,
     /// Fast CPU path: LoRA deltas added at run time instead of baked, keyed by the base tensor's data address.
     lora_rt: HashMap<usize, Vec<RtLora>>,
 }
@@ -54,7 +58,16 @@ impl Model<'_> {
 }
 
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize,
+    /// The table read row by row out of the page cache's way (shared with the prefetch thread, see `ple_prefetch`).
+    direct: Option<std::sync::Arc<crate::weights::DirectRows>>,
+}
+
+/// Rows of the PLE table held as raw bytes: a decode token touches 16 scattered rows of a few hundred bytes each, but
+/// each costs a random 4 KiB read (~180 µs on the SATA drive, ~11k IOPS), and they repeat across steps and across the
+/// accepted tokens of a speculative verify. The whole set a run touches is a few MB, so it is cheap to keep.
+const PLE_CACHE_ROWS: usize = 1 << 20;
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -413,7 +426,7 @@ impl<'a> Model<'a> {
             let t = w.get("per_layer_token_embd.weight")?;
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
-                crate::weights::DirectRows::open(f, at, t.row_bytes())
+                crate::weights::DirectRows::open(f, at, t.row_bytes()).map(std::sync::Arc::new)
             });
             let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
@@ -424,7 +437,26 @@ impl<'a> Model<'a> {
             w.get("output_norm.weight")?;
             None
         };
-        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new() };
+        let ple_cache = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<u64, Vec<u8>>::new()));
+        let mut m = Model { cfg, w, loras: Vec::new(), draft_model, ple, fast_matvec, lora_rt: HashMap::new(), ple_cache: ple_cache.clone(), ple_tx: None };
+        // A thread reads the PLE rows the speculative drafter can predict ahead (see `ple_prefetch`), so their ~180 µs
+        // random reads overlap the draft head's GPU work instead of stalling the next forward.
+        if let Some(direct) = m.ple.as_ref().and_then(|p| p.direct.clone()) {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<u64>>();
+            std::thread::Builder::new().name("ple-prefetch".into()).spawn(move || {
+                for rows in rx {
+                    for r in rows {
+                        if ple_cache.lock().unwrap().contains_key(&r) { continue; }
+                        if let Ok(b) = direct.row(r as usize) {
+                            let mut c = ple_cache.lock().unwrap();
+                            if c.len() >= PLE_CACHE_ROWS { c.clear(); }
+                            c.insert(r, b);
+                        }
+                    }
+                }
+            }).ok();
+            m.ple_tx = Some(tx);
+        }
         m.apply_lora(loras)?;
         Ok(m)
     }
@@ -736,17 +768,53 @@ impl<'a> Model<'a> {
         if rows.is_empty() { return Vec::new() }
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
         let mut emb = vec![0f32; self.cfg.n_embd];
-        let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
-        let mut buf = Vec::new();
-        for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) {
-            match direct.map(|f| f.read(r as usize, &mut buf)) {
-                Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
-                None => table.row(r as usize, e),
+        match self.ple.as_ref().and_then(|p| p.direct.as_ref()) {
+            // Each row is a scattered 4 KiB O_DIRECT read, a device round trip (~175 µs on a SATA SSD), so 16 of
+            // them one after another are most of a decode token. Issued side by side they share the drive's queue,
+            // which is the whole reason to keep the table out of the page cache (see `DirectRows`). Rows already in
+            // `ple_cache` (read by a previous step or the prefetch thread) skip the drive entirely.
+            Some(f) => {
+                use rayon::prelude::*;
+                let cached: Vec<Option<Vec<u8>>> = {
+                    let c = self.ple_cache.lock().unwrap();
+                    rows.iter().map(|r| c.get(r).cloned()).collect()
+                };
+                let miss: Vec<usize> = (0..rows.len()).filter(|&i| cached[i].is_none()).collect();
+                let read: Vec<std::io::Result<Vec<u8>>> = miss.par_iter().map(|&i| f.row(rows[i] as usize)).collect();
+                let mut got: Vec<Option<std::io::Result<Vec<u8>>>> = (0..rows.len()).map(|_| None).collect();
+                for (&i, b) in miss.iter().zip(read) { got[i] = Some(b); }
+                let mut told = false;
+                for (i, e) in emb.chunks_exact_mut(d).enumerate() {
+                    if let Some(b) = &cached[i] {
+                        table.row_of(b, e);
+                        continue;
+                    }
+                    match got[i].take().unwrap() {
+                        Ok(b) => {
+                            table.row_of(&b, e);
+                            let mut c = self.ple_cache.lock().unwrap();
+                            if c.len() < PLE_CACHE_ROWS { c.insert(rows[i], b); }
+                        }
+                        Err(err) => {
+                            if !told { told = true; crate::say!("PLE row {}: {err}; read through the map", rows[i]); }
+                            table.row(rows[i] as usize, e);
+                        }
+                    }
+                }
             }
+            None => for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) { table.row(r as usize, e) },
         }
         emb
+    }
+
+    /// Queue the PLE rows `token` needs for the background thread while the GPU works on the drafts. `prev` is a copy
+    /// of the n-gram context the forward will actually use (the prefetch only warms the cache; a wrong guess is
+    /// harmless, it just does not save a read). Nothing happens without `direct`.
+    pub fn ple_prefetch(&self, prev: &mut [i64; 2], token: u32) {
+        if let Some(tx) = &self.ple_tx {
+            let rows = self.ple_rows(prev, token);
+            if !rows.is_empty() { let _ = tx.send(rows); }
+        }
     }
 
     /// The PLE block (`build_ple`) on the stack `r`: a per-stream gate from key·query scales the value, and the

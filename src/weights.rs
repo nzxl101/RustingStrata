@@ -123,7 +123,9 @@ impl<'a> Weights<'a> {
             repacked: Vec::new(),
         };
         // llama.cpp src/models/qwen3next.cpp: per key head group, r = nv / nk beta rows, then r alpha rows.
-        for il in 0..c.n_layer {
+        // The MTP block (`blk.n_layer`, when present) carries the same fused hyper-connection tensors (qwen4exp), so
+        // the split below runs over it too.
+        for il in 0..c.n_layer + c.n_nextn {
             let p = c.phys_layer.get(il).copied().unwrap_or(il);
             if p != il { continue; }
             let leak = |v: Vec<u8>| -> &'a [u8] { Box::leak(v.into_boxed_slice()) };
@@ -143,6 +145,19 @@ impl<'a> Weights<'a> {
                 let half = Tensor { rows: nv, ..ba };
                 w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: &ba.data[..split_at], ..half });
                 w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: &ba.data[split_at..], ..half });
+            }
+            // Qwen4 writes the hyper-connection down and inject matrices as one tensor (llama.cpp qwen4exp
+            // `create_merged`): the `hc_low_rank` down rows first, then the `hc_n` inject rows.
+            if c.hc_n > 0 {
+                for p in ["hc_attn", "hc_ffn"] {
+                    let Ok(di) = w.layer(il, &format!("{p}_down_inject.weight")) else { continue };
+                    let (lr, hc, rb) = (c.hc_rank, c.hc_n, di.row_bytes());
+                    anyhow::ensure!(lr > 0 && di.rows == lr + hc,
+                        "blk.{il}.{p}_down_inject: {} rows, expected {lr} down + {hc} inject", di.rows);
+                    let split_at = lr * rb;
+                    w.built.insert(format!("blk.{il}.{p}_down.weight"), Tensor { rows: lr, data: &di.data[..split_at], ..di });
+                    w.built.insert(format!("blk.{il}.{p}_inject.weight"), Tensor { rows: hc, data: &di.data[split_at..], ..di });
+                }
             }
             let Ok(ba) = w.layer(il, "ssm_ba.weight") else { continue };
             let (nk, nv, rb) = (c.ssm_n_group, c.ssm_dt_rank, ba.row_bytes());
@@ -493,8 +508,10 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 /// Rows of a mapped table read from its file with `pread` and `O_DIRECT`, past the page cache and the file system's
 /// own readahead. On ZFS a page fault in the mapped Flash-Next n-gram table starts ZFS's prefetch (up to 64 MB by
 /// default), which no madvise reaches: a few scattered rows a token then read about 40 times the bytes they need
-/// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
-/// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
+/// (issue #132). The table is also 11.5 GB on the 35B, and leaving it in the page cache for the length of a session
+/// evicts the expert weights that compete for RAM with it, which costs more (8 MB a token from the drive in warm
+/// decode) than reading the rows does. `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never;
+/// by default when the model does not fit in RAM (when it fits, the preload keeps the table in the page cache).
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
@@ -506,8 +523,7 @@ impl DirectRows {
         let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
-            None => !fits_ram() && path.canonicalize().ok().zip(std::fs::read_to_string("/proc/self/mountinfo").ok())
-                .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
+            None => !fits_ram(),
         };
         if !on { return None; }
         #[cfg(target_os = "linux")]
@@ -550,6 +566,13 @@ impl DirectRows {
         }
         #[cfg(not(unix))]
         { let _ = (r, buf); Err(std::io::ErrorKind::Unsupported.into()) }
+    }
+
+    /// The bytes of row `r`, copied out of the aligned read buffer (O_DIRECT needs 4 KiB alignment, the row does not
+    /// have it), so callers can read several rows side by side and dequantize them afterwards.
+    pub fn row(&self, r: usize) -> std::io::Result<Vec<u8>> {
+        let mut buf = Vec::new();
+        Ok(self.read(r, &mut buf)?.to_vec())
     }
 }
 
