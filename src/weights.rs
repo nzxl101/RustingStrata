@@ -174,6 +174,25 @@ impl<'a> Weights<'a> {
             w.built.insert(format!("blk.{il}.ssm_beta.weight"), Tensor { data: leak(b), ..half });
             w.built.insert(format!("blk.{il}.ssm_alpha.weight"), Tensor { data: leak(a), ..half });
         }
+        // Qwen4 (qwen4exp) converters merge the hyper-connection down and inject matmuls: hc_rank hc_down rows, then
+        // hc_n hc_inject rows (llama.cpp src/models/qwen4exp.cpp `create_merged`). The nextn block has them too.
+        // A standalone MTP draft GGUF (`--mtp-model`) holds the block in the companion file: the target then has no
+        // `nextn_predict_layers`, n_nextn is 0, and blk.{n_layer} still needs the split.
+        for il in 0..c.n_layer + c.n_nextn.max(1) {
+            for m in ["attn", "ffn"] {
+                // Only an absent tensor is skipped (other architectures); a type or shape error stops the load.
+                let di = match w.layer(il, &format!("hc_{m}_down_inject.weight")) {
+                    Ok(t) => t,
+                    Err(e) if e.to_string().starts_with("missing tensor ") => continue,
+                    Err(e) => return Err(e),
+                };
+                anyhow::ensure!(c.hc_n > 0 && di.rows == c.hc_rank + c.hc_n,
+                    "blk.{il}.hc_{m}_down_inject: {} rows, expected {}", di.rows, c.hc_rank + c.hc_n);
+                let split_at = c.hc_rank * di.row_bytes();
+                w.built.insert(format!("blk.{il}.hc_{m}_down.weight"), Tensor { rows: c.hc_rank, data: &di.data[..split_at], ..di });
+                w.built.insert(format!("blk.{il}.hc_{m}_inject.weight"), Tensor { rows: c.hc_n, data: &di.data[split_at..], ..di });
+            }
+        }
         // Standalone llama.cpp DFlash / DFlash2 GGUF (`general.architecture = "dflash"` with unprefixed tensors).
         if let Some(ag) = aux_g.filter(|ag| {
             !ag.tensors.contains_key("dflash.fc.weight")
