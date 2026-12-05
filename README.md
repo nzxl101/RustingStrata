@@ -64,7 +64,7 @@ Measured on:
 | Prefill, 4K prompt | **390-440 tok/s** |
 | Prefill, 132K-token prompt | 374 tok/s (about 6 minutes cold; prefix caching makes later turns cheap) |
 | Long-context retrieval | passed: correct code recovered from a 132,782-token prompt |
-| Resident experts, 256K/q8 | 2693 of 10496, 5369 MB of expert slots |
+| Resident experts, 256K/q8 | 2635 of 10496, 5254 MB of expert slots |
 
 Context is paid for in expert slots (the KV cache is 20 MB per 1024 tokens at f16 and 10.6 MB at q8, the sparse
 indexer pool is 1.4 MB per 1024, and each resident expert is about 2 MB):
@@ -75,7 +75,7 @@ indexer pool is 1.4 MB per 1024, and each resident expert is about 2 MB):
 | 64K | f16 | 3625 | 89.2% | 71 |
 | 128K | f16 | 2870 | 85.4% | 72 |
 | 256K | f16 | 1381 | 59-61% | 52 |
-| 256K | q8 | 2693 | 82-83% | 72-73 |
+| 256K | q8 | 2635 | 82-83% | 72-73 |
 | 512K | q8 | 1025 | ~50% | 48-51 |
 | 1M | q4 | 514 | ~35% | 42 |
 

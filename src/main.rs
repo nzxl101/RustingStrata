@@ -50,7 +50,8 @@ struct Engine {
     #[arg(long)]
     chunk: Option<usize>,
     /// VRAM left free after placing expert layers, in MB. One value applies to every device; `512,256` gives one
-    /// per device in `--device` order, and `0:512,1:256` gives one per GPU index.
+    /// per device in `--device` order, and `0:512,1:256` gives one per GPU index. The plan also keeps 64 MB for the
+    /// scratch and graph executables a prompt sizes on first use.
     #[arg(long, default_value = "512", value_delimiter = ',')]
     vram_margin: Vec<String>,
     /// Speculative decoding with the model's MTP draft head, N drafts per step (GPU; greedy output unchanged, sampling keeps its distribution)

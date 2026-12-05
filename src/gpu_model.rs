@@ -11,6 +11,11 @@ pub const STEP_ROWS: usize = 4;
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
 const KV_MIN: usize = 256;
+/// VRAM kept above the expert cache for allocations made after the plan: the backend scratch a prompt's first prefill
+/// sizes (`q8`, `xh`, `sk`, `skc`, `mla_part`, rope tables) and the graph executables instantiated on first use. The
+/// plan used to leave ~143 MB on a 12 GB card, a first 12k-token prompt spent ~42 MB of it, and a `nt=2` verify graph
+/// then failed to instantiate at 12 MB free (CUDA_ERROR_OUT_OF_MEMORY, a 500 to the client).
+const RUNTIME_RESERVE: usize = 64 << 20;
 use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
@@ -1111,10 +1116,11 @@ impl<'a> GpuModel<'a> {
             Some(QsaBufs { saved: gpu.zeros::<f32>(ring.len() / 4)?, ring, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(TMAX * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
         } else { None };
-        // Each slot's `save_state` copy, before the expert plan so that it leaves room for them (one slot allocates it
-        // at its first `save_state`).
+        // Each slot's `save_state` copy, before the expert plan so that it leaves room for them. One slot keeps it in
+        // VRAM (allocated here, where the plan counts it, not at its first `save_state`); several slots copy only at a
+        // prompt's start and end, so theirs lives in host memory.
         let mut seqs: Vec<Seq> = (0..ns).map(|_| Seq::default()).collect();
-        if ns > 1 { for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, true)?; } }
+        for q in &mut seqs { q.saved = alloc_saved(&*gpu, &layers, ns > 1)?; }
         let saved = std::mem::take(&mut seqs[0].saved);
         // `step_batch` covers plain dense attention models in one part; the rest decode `STEP_ROWS` rows a forward.
         // A model with DeltaNet layers or experts takes the layers of the prefill (`prefill_chunk` in rows mode), also
@@ -1174,7 +1180,7 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                None => free1.saturating_sub(vram_margin),
+                None => free1.saturating_sub(vram_margin).saturating_sub(RUNTIME_RESERVE),
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };

@@ -252,6 +252,9 @@ struct Tune {
 
 /// Graphs kept by `Gpu::graph`.
 const GRAPHS_MAX: usize = 32;
+/// Below this free VRAM (MB) a new graph is not recorded: a 40-layer forward's executable takes ~10 MB, and a capture
+/// that cannot instantiate costs more than the graph saves. A request still runs, uncaptured.
+const GRAPH_MIN_FREE_MB: usize = 32;
 
 impl Tune {
     /// The shipped values: `GEMM_BK = 64`, no minimum-block hint, the byte-for-byte `QI` load widths.
@@ -1125,8 +1128,13 @@ impl Backend for Gpu {
     /// summed in another order than `mma.sync`, so a cross-backend comparison is by tolerance, not bit for bit.
     fn volta(&self) -> bool { !self.i8_gemm }
     fn alloc(&self, bytes: usize) -> anyhow::Result<Buf> {
-        let s = self.stream.alloc_zeros::<u8>(bytes.max(1))?;
-        Ok(Buf::new(self.ptr(&s), s.len(), s))
+        match self.stream.alloc_zeros::<u8>(bytes.max(1)) {
+            Ok(s) => Ok(Buf::new(self.ptr(&s), s.len(), s)),
+            Err(e) => {
+                let (free, total) = self.ctx.mem_get_info().unwrap_or((0, 0));
+                Err(anyhow::anyhow!("cuda alloc {bytes} bytes failed ({} MB free of {} MB): {e:?}", free >> 20, total >> 20))
+            }
+        }
     }
 
     // Returns once `src` is copied (a copy still reading `src` after return broke greedy output).
@@ -1216,20 +1224,45 @@ impl Backend for Gpu {
         // runs uncaptured (16 slots otherwise ran the device out of memory).
         // ponytail: a fixed cap; key the graphs without slot numbers if many slots need the graphs' speed.
         if *SYNC_EACH || std::env::var_os("STRATA_NO_GRAPH").is_some() || self.graphs.lock().unwrap().len() >= GRAPHS_MAX { return f(); }
-        self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let r = f();
-        let g = self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH)?;
-        r?;
-        let g = g.ok_or_else(|| anyhow::anyhow!("empty CUDA graph"))?;
-        g.launch()?;
-        // A rope table the capture lacked: make it, and capture again next time (this graph computes it per call).
-        let want = std::mem::take(&mut self.fr.lock().unwrap().1);
-        if !want.is_empty() {
-            for (base, n_rot) in want { self.rope_fr(base, n_rot)?; }
-            return Ok(());
+        let log = std::env::var_os("STRATA_GRAPH_LOG").is_some();
+        let free = || self.ctx.mem_get_info().map_or(0, |(f, _)| f >> 20);
+        let free0 = free();
+        // Under memory pressure skip the capture: its executable would compete with the prompt scratch, and a failed
+        // instantiate costs a second forward. The request runs either way.
+        if free0 < GRAPH_MIN_FREE_MB { return f(); }
+        if let Err(e) = self.stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL) {
+            // A graph is an optimization: never fail the request because it cannot be recorded.
+            crate::say!("graph {key:#x}: not captured ({e}); running uncaptured");
+            return f();
         }
-        self.graphs.lock().unwrap().insert(key, Graph(g));
-        Ok(())
+        let r = f();
+        match self.stream.end_capture(sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH) {
+            Ok(Some(g)) => {
+                r?;
+                g.launch()?;
+                // A rope table the capture lacked: make it, and capture again next time (this graph computes it per call).
+                let want = std::mem::take(&mut self.fr.lock().unwrap().1);
+                if !want.is_empty() {
+                    for (base, n_rot) in want { self.rope_fr(base, n_rot)?; }
+                    return Ok(());
+                }
+                self.graphs.lock().unwrap().insert(key, Graph(g));
+                if log {
+                    let n = self.graphs.lock().unwrap().len();
+                    crate::say!("graph {key:#x}: instantiated, {} MB, {n} graphs, {} MB free", free0.saturating_sub(free()), free());
+                }
+                Ok(())
+            }
+            Ok(None) => { r?; f() }
+            Err(e) => {
+                // The capture recorded the forward, but instantiating it ran out of memory at the headroom the
+                // expert cache leaves. The recorded work never ran, so run it once uncaptured.
+                self.fr.lock().unwrap().1.clear();
+                r?;
+                crate::say!("graph {key:#x}: cannot instantiate at {} MB free ({e}); running uncaptured", free());
+                f()
+            }
+        }
     }
     fn graph_drop(&self, key: u64) -> anyhow::Result<()> {
         self.graphs.lock().unwrap().remove(&key);
@@ -1256,7 +1289,7 @@ impl Backend for Gpu {
         unsafe { std::ptr::write_bytes(h as *mut u8, 0, len) };
         self.ctx.bind_to_thread()?;
         let r = unsafe { sys::cuMemHostRegister_v2(h as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE) };
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostRegister: {r:?}");
+        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostRegister {len} bytes: {r:?}");
         // From here a failure drops `reg`, which unregisters the range before the mapping goes.
         let reg = Reg(m, h);
         let mut dev = 0;
