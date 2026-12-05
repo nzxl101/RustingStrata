@@ -12,7 +12,7 @@ The engine picks the code path from `general.architecture` in the file.
 | Qwen3 | `qwen3`, `qwen3moe` | GPU forward with `--gpu` (CUDA or Vulkan), CPU reference without it |
 | Qwen3-Next | `qwen3next` | same |
 | Qwen3.5 / Qwen3.6, [Ternary Bonsai 2](#ternary-bonsai-2-2b-and-9b-ptq1_0) | `qwen35`, `qwen35moe` | same |
-| Qwen3.8-Flash-Next | `qwen4exp` | same |
+| Qwen3.8-Flash-Next, [Qwen4-35B-A3B](#qwen4-35b-a3b-ud-q5_k_m-395-gb) | `qwen4exp` | same |
 | SenseNova-Loop | `sensenova_loop` | same |
 | Recursive Flint | `flint` | same |
 | [Gemma 4](#gemma-4-26b-a4b-ud-q4_k_xl-17-gb) | `gemma4` | own forward, matvecs and expert cache on the card, attention on the CPU |
@@ -43,6 +43,52 @@ and 32 GB RAM:
 | Qwen3.6-35B-A3B UD-IQ4_XS (57% of experts fit in VRAM) | IQ3_S, IQ4_XS, Q6_K, Q8_0 | 94 / 96 tok/s |
 | Qwen3-Next-80B-A3B-Instruct UD-IQ1_S (most experts on the CPU) | IQ1_S to IQ4_NL, Q4_K to Q8_0, BF16 | 92 / 90 tok/s |
 | Qwen3.8-Flash-Next GSQ-RCO IQ2_XS (64 GB in two files, pass the `-00001-of-00002` one; 18% of experts fit in VRAM, and with 32 GB RAM the rest are partly read from disk) | Q2_0, IQ1_M to IQ4_XS, Q6_K, Q8_0, F16, BF16 | 22 / 20 tok/s |
+
+## Qwen4-35B-A3B (UD-Q5_K_M, 39.5 GB)
+
+`chat`, `generate`, `serve`, `score`, `bench` and `check` run Qwen4-35B-A3B (architecture `qwen4exp`, the same code
+path as Qwen3.8-Flash-Next): 40 layers plus the MTP layer, three Gated DeltaNet layers then one full-attention layer, 256 experts a layer
+with 8 routed, hyper-connections (the residual is several streams, mixed before and after every block), a per-layer
+n-gram embedding table, sparse attention that picks the keys a row reads once the context is long, and an MTP layer
+(`--mtp N` drafts N tokens a step, off by default). Pass the `-00001-of-00002` file; the second shard holds the 14.3 GiB
+n-gram table, which stays in RAM.
+
+```bash
+rustingstrata chat --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf
+rustingstrata serve --gpu --model Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf --parallel 4 --ctx 16384
+```
+
+The file does not fit in 12 GB of VRAM: the most used experts stay on the card and the rest run on the CPU at the same
+time. `serve --parallel N` keeps the n-gram and sparse-attention state per slot. Splitting the layers over two GPUs is
+in the code and tested only as a fake 20/20 split on one card (`qwen4_slots_match_single`); no two-GPU numbers yet.
+
+Quality vs llama.cpp (1579b02), UD-Q5_K_M, top token over 20 prompts x 32 steps of llama.cpp's greedy output:
+llama.cpp agrees with itself (batch against token-by-token) at 613 of 640. RustingStrata matches either of llama.cpp's
+answers at 618 (CPU), 615 (CUDA) and 618 (Vulkan) steps; the misses are near ties.
+
+Speed against llama.cpp is in [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-ud-q5_k_m).
+
+The file differs from a Qwen3.8-Flash-Next file in three places:
+
+| | in the file | in the engine |
+|---|---|---|
+| hyper-connection weights | `hc_attn_down_inject`, `hc_ffn_down_inject`: one matrix with the `down` rows, then `hc_n` inject rows | split into `down` and `inject` at load (`weights.rs`), MTP layer included; a fused tensor of the wrong type or row count stops the load |
+| pre-tokenizer | `qwen4`: the Qwen3.5 pattern, and a pre-token that is itself in the vocabulary is one token (`ignore_merges`) | `tokenizer.rs`; `tests/qwen4_tokenizer.rs` compares it with the official `tokenizer-compat/tokenizer.json` on sample texts and on the text of every vocabulary entry (`STRATA_QWEN4_TOKENIZER`) |
+| chat template | `<think>{reasoning}</think>{answer}` with no newlines, a `tool` role, and a `Reasoning effort is set to ...` system line before the conversation | `Template::Qwen4` in `chat.rs`; the tests' expected prompts are jinja2 renders of the GGUF's template (`tools/qwen4_ref/render_template.py`) |
+
+Notes on the template:
+
+- A request's `reasoning_effort` goes to the system line. The template has `xhigh`, `high`, `low` and `off`; the
+  OpenAI names are taken as the nearest of them (`max` as `xhigh`, `medium` as `high`, `minimal` as `low`, `none` as
+  `off`), and any other value is ignored. `off` turns thinking off. Without a level, thinking on renders `high` and
+  thinking off (`--think false`, `enable_thinking: false`) renders `off`.
+- The template itself raises an error for an unknown level and for a level that contradicts `enable_thinking`. The
+  engine answers such a request: thinking is off when either of the two says so.
+- Tool results keep the order of the request. The template sorts them by `tool_call_id` when every id resolves; the
+  engine's messages carry no ids.
+- The first token of the `gpu_forward_matches_cpu_reference` prompt is a near-tie on the UD-Q4_K_XL file (the CPU
+  scores two tokens 0.0004 apart, and HIP and Vulkan on an RX 9070 XT pick different ones), so the test accepts a GPU
+  choice that the CPU scores within twice the GPU's largest logit error of its own.
 
 ## GGUF types
 
@@ -186,6 +232,9 @@ token a step with `--mtp 1` (off by default).
 rustingstrata chat --model GigaChat4-37B-A4B-Q4_K_M.gguf
 rustingstrata serve --model GigaChat4-37B-A4B-Q4_K_M.gguf --port 8080
 ```
+
+On an AMD card (`--backend hip`) the expert cache needs a cap such as `STRATA_DS_GPU_EXPERTS=4`, or it fills a 16 GB
+card; the reason and the measured speed are in [HIP.md](HIP.md#run-gigachat-4-on-a-16-gb-card).
 
 The matrix products and the routed experts that fit run on the card; the other experts run on the CPU at the same
 time. In this file the experts' gate and up matrices are Q4_K and the down matrix is Q4_K in 16 layers and Q6_K in 15;

@@ -190,6 +190,21 @@ fn opens_split_model() {
     }
 }
 
+/// The second shard is in another folder and `--ple` names it.
+#[test]
+fn split_shard_from_ple() {
+    let d = std::env::temp_dir().join(format!("strata-{}-split-ple", std::process::id()));
+    std::fs::create_dir_all(d.join("x")).unwrap();
+    let (p1, p2) = (d.join("m-00001-of-00002.gguf"), d.join("x/m-00002-of-00002.gguf"));
+    std::fs::write(&p1, shard("a", 1.5)).unwrap();
+    std::fs::write(&p2, shard("b", 2.5)).unwrap();
+    let e = Gguf::open_with_ple(&p1, Default::default(), None).err().unwrap();
+    let g = Gguf::open_with_ple(&p1, Default::default(), Some(p2));
+    std::fs::remove_dir_all(&d).ok();
+    assert!(format!("{e:#}").contains("--ple"), "{e:#}");
+    assert_eq!(g.unwrap().tensors.len(), 2);
+}
+
 #[test]
 fn qwen4exp_config() {
     let p = std::path::Path::new("/mnt/ollama/qwen4exp/Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf");
@@ -300,6 +315,89 @@ fn flint_syn() -> Gguf {
     let g = Gguf::open(&p).unwrap();
     std::fs::remove_file(&p).ok();
     g
+}
+
+/// Minimal qwen4exp file (one attention layer, metadata and F32 tensors); `ty` overrides the ggml type of a tensor.
+fn qwen4_syn(tag: &str, tensors: &[(&str, [u64; 2], u32)]) -> Gguf {
+    let mut b = Vec::new();
+    b.extend(b"GGUF");
+    b.extend(3u32.to_le_bytes());
+    b.extend((tensors.len() as u64).to_le_bytes());
+    b.extend(10u64.to_le_bytes()); // kv
+    w_str(&mut b, "general.architecture"); b.extend(8u32.to_le_bytes()); w_str(&mut b, "qwen4exp");
+    kv_u32(&mut b, "qwen4exp.hyper_connection.low_rank", 3);
+    kv_u32(&mut b, "qwen4exp.block_count", 1);
+    kv_u32(&mut b, "qwen4exp.embedding_length", 8);
+    kv_u32(&mut b, "qwen4exp.attention.head_count", 2);
+    kv_u32(&mut b, "qwen4exp.attention.head_count_kv", 1);
+    kv_u32(&mut b, "qwen4exp.attention.key_length", 4);
+    kv_u32(&mut b, "qwen4exp.full_attention_interval", 1);
+    kv_u32(&mut b, "qwen4exp.hyper_connection.count", 2);
+    kv_f32(&mut b, "qwen4exp.attention.layer_norm_rms_epsilon", 1e-6);
+    let mut off = 0u64;
+    for (name, dims, ty) in tensors {
+        w_str(&mut b, name);
+        b.extend(2u32.to_le_bytes());
+        for d in dims { b.extend(d.to_le_bytes()); }
+        b.extend(ty.to_le_bytes());
+        b.extend(off.to_le_bytes());
+        off += (dims[0] * dims[1] * 4).next_multiple_of(32);
+    }
+    while b.len() % 32 != 0 { b.push(0); }
+    // Ascending F32 values across tensors, so a row's contents say where it came from.
+    let mut v = 0.0f32;
+    for (_, dims, _) in tensors {
+        for _ in 0..dims[0] * dims[1] { b.extend(v.to_le_bytes()); v += 1.0; }
+        while b.len() % 32 != 0 { b.push(0); }
+    }
+    let p = std::env::temp_dir().join(format!("strata-{}-{tag}.gguf", std::process::id()));
+    std::fs::write(&p, &b).unwrap();
+    let g = Gguf::open(&p).unwrap();
+    std::fs::remove_file(&p).ok();
+    g
+}
+
+/// `hc_attn_down_inject` splits into `hc_attn_down` (the first low_rank rows) and `hc_attn_inject` (the last hc_n rows).
+#[test]
+fn qwen4_down_inject_splits() {
+    let g = qwen4_syn("qwen4-di", &[("blk.0.hc_attn_down_inject.weight", [4, 5], 0), ("blk.0.hc_ffn_down_inject.weight", [4, 5], 0),
+        ("token_embd.weight", [8, 16], 0)]);
+    let w = Weights::new(&g).unwrap();
+    // The attn tensor holds values 0..20, the ffn tensor 20..40; inject is the last hc_n = 2 rows of each.
+    for (p, base) in [("attn", 0), ("ffn", 20)] {
+        let (down, inject) = (w.get(&format!("blk.0.hc_{p}_down.weight")).unwrap(), w.get(&format!("blk.0.hc_{p}_inject.weight")).unwrap());
+        assert_eq!((down.rows, down.cols, inject.rows, inject.cols), (3, 4, 2, 4), "{p}");
+        assert_eq!(down.to_f32(), (base..base + 12).map(|i| i as f32).collect::<Vec<_>>(), "{p}");
+        assert_eq!(inject.to_f32(), (base + 12..base + 20).map(|i| i as f32).collect::<Vec<_>>(), "{p}");
+    }
+}
+
+/// A file with no fused tensor at all still loads (the split loop skips only an absent tensor).
+#[test]
+fn qwen4_without_down_inject_loads() {
+    let g = qwen4_syn("qwen4-nodi", &[("token_embd.weight", [8, 16], 0)]);
+    let w = Weights::new(&g).unwrap();
+    assert!(w.get("blk.0.hc_attn_down.weight").is_err());
+}
+
+/// A standalone MTP companion file: the target has no nextn metadata, and the companion's blk.{n_layer} is split too.
+#[test]
+fn qwen4_companion_down_inject_splits() {
+    let g = qwen4_syn("qwen4-tgt", &[("token_embd.weight", [8, 16], 0)]);
+    let aux = qwen4_syn("qwen4-mtp", &[("blk.1.hc_attn_down_inject.weight", [4, 5], 0), ("blk.1.hc_ffn_down_inject.weight", [4, 5], 0)]);
+    let w = Weights::new_with_aux(&g, Some(&aux)).unwrap();
+    for m in ["attn", "ffn"] {
+        assert_eq!(w.get(&format!("blk.1.hc_{m}_down.weight")).unwrap().rows, 3, "{m}");
+        assert_eq!(w.get(&format!("blk.1.hc_{m}_inject.weight")).unwrap().rows, 2, "{m}");
+    }
+}
+
+/// A fused tensor with an unknown ggml type is an error from the load, not a silently skipped layer.
+#[test]
+fn qwen4_down_inject_bad_type_fails_load() {
+    let g = qwen4_syn("qwen4-badty", &[("blk.0.hc_attn_down_inject.weight", [4, 5], 9999), ("token_embd.weight", [8, 16], 0)]);
+    let e = Weights::new(&g).err().expect("unknown ggml type on hc_attn_down_inject must fail the load");
+    assert!(format!("{e}").contains("blk.0.hc_attn_down_inject.weight"), "{e}");
 }
 
 #[test]
