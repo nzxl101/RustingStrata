@@ -271,6 +271,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
 - `--thinking-budget N` (`chat` and `serve`) ends the thinking block after `N` tokens by inserting `</think>`,
   so the model goes on to the answer (0, the default, is no limit). A request overrides it with
   `thinking_budget` or `chat_template_kwargs.thinking_budget` (Anthropic: `thinking.budget_tokens`).
+- `--reasoning-effort LEVEL` (`serve`) is the `reasoning_effort` of a request that sends none: `none`, `off`,
+  `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or a number from 0 to 0.99 (Inkling 2). Any other value stops
+  the start. A request's own `reasoning_effort` wins; `none` turns thinking off as it does in a request. It acts on
+  the models whose template reads an effort level (Qwen4 takes `xhigh`, `high` and `low`), as the request field does.
 - `--short N` prompts shorter than `N` tokens skip the batched prefill and go token by token (default: from
   `rustingstrata calibrate`, else 32).
 - `--allowed-hosts ai-server.lan` (or `STRATA_ALLOWED_HOSTS`) allows a LAN name when `serve` is bound to `0.0.0.0`.
@@ -304,7 +308,10 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   file. Without `--ple`, a model file with no table takes the one `.gguf` next to it whose name has `PLE` in it and
   that holds the table; if there are none or several, the load stops and asks for `--ple`. It also names the shard
   of a split model that is not in the first shard's folder (unsloth's Qwen4 files keep the table alone in the last
-  shard, so it can be on another drive).
+  shard, so it can be on another drive). A `--ple`-named file used for a missing LAST shard may be a standalone
+  n-gram GGUF with `split.no = 0` instead of the expected shard number, but it must hold
+  `per_layer_token_embd.weight`; `--ple` names one file and is used at most once, and shards resolved from the
+  model's folder must still match their number.
 - `--lora PATH:SCALE` applies a LoRA adapter at runtime, see [LORA.md](LORA.md).
 - `--mcp FILE` (`serve` only, or `STRATA_MCP`) lists the MCP servers whose tools the chat page may call, see
   [Tools (MCP)](#tools-mcp).
@@ -356,8 +363,8 @@ other MCP clients use, and pass it with `--mcp <file>` (or `STRATA_MCP`; the def
   -100 and `false` ban the token. A token id that is not in the vocabulary is a `400`.
 - `grammar` (llama.cpp's GBNF, as a string) limits the reply to the text the grammar allows, for example
   `root ::= "yes" | "no"` or llama.cpp's `grammars/json.gbnf`. The reply ends only once the grammar is complete.
-  Thinking is off for the request unless `chat_template_kwargs.enable_thinking` turns it on, because the grammar
-  holds for the thinking text too. A grammar that does not parse is a `400` with the reason. With a grammar or a
+  Thinking is off for the request unless `chat_template_kwargs.enable_thinking` turns it on; then the model thinks
+  freely and the grammar holds from `</think>` on, as in llama.cpp, so the answer is `content` and not reasoning. A grammar that does not parse is a `400` with the reason. With a grammar or a
   bias the GPU drafts (`--mtp`, `--spec-type`) are off for that request. When the grammar refuses the token the
   model picked, the whole vocabulary is checked against it (10 to 200 ms for a 150K vocabulary, more for grammars
   that let free text through). `/v1/messages` takes neither field.
